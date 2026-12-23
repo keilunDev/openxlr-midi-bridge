@@ -81,16 +81,14 @@ DEFAULTS = {
 }
 
 def load_config() -> dict:
-    """Load config from file, creating it with defaults if missing."""
     os.makedirs(CONFIG_DIR, exist_ok=True)
     if not os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH, "w") as f:
             json.dump(DEFAULTS, f, indent=2)
         print(f"  Config created: {CONFIG_PATH}")
-        return json.loads(json.dumps(DEFAULTS))  # deep copy
+        return json.loads(json.dumps(DEFAULTS))
     with open(CONFIG_PATH) as f:
         cfg = json.load(f)
-    # Merge with defaults for any new keys added in future versions
     merged = json.loads(json.dumps(DEFAULTS))
     _deep_merge(merged, cfg)
     return merged
@@ -123,19 +121,15 @@ PROFILES = CFG["profiles"]
 active_profile: str = PROFILES[0]
 _profile_toggle_time: float = 0.0
 
-# Parse knobs config (keys are strings in JSON, convert to int)
 KNOBS: dict[int, tuple] = {}
 for k, v in CFG["knobs"].items():
     KNOBS[int(k)] = (v["kind"], v["target"], v["min"], v["max"])
 
-# Parse buttons config
 BUTTONS: dict[int, tuple] = {}
 for k, v in CFG["buttons"].items():
     BUTTONS[int(k)] = (v["kind"], v["target"])
 
 MIX_CYCLE: dict[str, list] = CFG["mix_cycle"]
-
-# Parse knob press notes
 KNOB_PRESS_NOTES: dict[int, int] = {int(k): int(v) for k, v in CFG["knob_press_notes"].items()}
 
 # ─── USB MIC MUTE (Shure MV7 via USB) ─────────────────────────────────────────
@@ -672,6 +666,22 @@ def sync_active_profile(state: dict):
         return
     active_profile = profile
 
+# ─── COMMAND BUTTON ───────────────────────────────────────────────────────────
+
+def run_command(cmd: str | list):
+    """Execute a user-defined command from config. Supports list or shell string."""
+    try:
+        if isinstance(cmd, list):
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        else:
+            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
+        if result.returncode != 0:
+            print(f"  CMD FAILED (rc={result.returncode}): {cmd}\n  stderr: {result.stderr.strip()}")
+        else:
+            print(f"  CMD OK: {cmd}")
+    except Exception as e:
+        print(f"  CMD ERROR: {e}")
+
 # ─── MIDI IN ──────────────────────────────────────────────────────────────────
 
 def on_midi(data):
@@ -738,6 +748,12 @@ def on_midi(data):
             elif kind == "profile_toggle":
                 toggle_profile()
                 set_button_led(note, active_profile == "Speakers")
+
+            elif kind == "command":
+                run_command(target)
+                # Brief LED flash as confirmation
+                set_button_led(note, True)
+                threading.Timer(0.5, lambda n=note: set_button_led(n, False)).start()
 
 # ─── STATE SYNC: OpenXLR → LEDs ───────────────────────────────────────────────
 
@@ -898,4 +914,4 @@ def main():
         print("\nStopped.")
 
 if __name__ == "__main__":
-    main()
+    main()   
