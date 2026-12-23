@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenXLR MIDI Bridge (X-Touch Mini ↔ OpenXLR)
+After=openxlr-daemon.service
+Requires=openxlr-daemon.service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/openxlr-midi-bridge.py
+Restart=on-failure
+RestartSec=5
+Environment=XDG_RUNTIME_DIR=%t
+Environment=PATH=%h/.local/bin:/usr/bin:/bin
+# Wait for the control socket to appear (daemon creates it)
+ExecStartPre=/bin/bash -c 'for i in {1..30}; do [ -S "$XDG_RUNTIME_DIR/openxlr/control.sock" ] && exit 0; sleep 1; done; exit 1'
+
+[Install]
+WantedBy=default.target
