@@ -519,6 +519,7 @@ _last_sent: dict = {}
 _user_cycled: set = set()
 
 _mute_suppress: dict = {}
+_mute_retry: dict = {}
 _mic_mute_suppress: float = 0.0
 
 _pending_volumes: dict[str, float] = {}
@@ -577,7 +578,25 @@ def derive_state(state: dict):
         else:
             active_mix[target] = "headphones"
 
-        channel_muted[target] = p_mix in muted_in
+        derived_muted = p_mix in muted_in
+        local_muted = channel_muted.get(target, False)
+
+        if derived_muted != local_muted:
+            # OpenXLR state disagrees with our local intent —
+            # the command may not have been applied. Re-send.
+            retries = _mute_retry.get(target, 0)
+            if retries < 3:
+                print(f"  MISMATCH {target}: local={local_muted} openxlr={derived_muted} → re-sending (retry {retries+1})")
+                send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": p_mix, "value": local_muted})
+                _mute_retry[target] = retries + 1
+                _mute_suppress[target] = now  # extend suppress
+                continue  # keep local state, don't overwrite
+            else:
+                print(f"  MISMATCH {target}: giving up after {retries} retries, adopting OpenXLR state")
+                _mute_retry.pop(target, None)
+
+        channel_muted[target] = derived_muted
+        _mute_retry.pop(target, None)
 
 def apply_channel_state(target: str):
     dest = active_mix.get(target, "headphones")
@@ -596,6 +615,7 @@ def apply_channel_state(target: str):
     send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": "monitor", "value": mon_muted})
     send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": "monitor2", "value": mon2_muted})
     _mute_suppress[target] = time.monotonic()
+    _mute_retry.pop(target, None)
 
 # ─── MIX ROUTING ──────────────────────────────────────────────────────────────
 
@@ -614,6 +634,7 @@ def toggle_mute(target: str):
     p_mix = primary_mix()
     send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": p_mix, "value": channel_muted[target]})
     _mute_suppress[target] = time.monotonic()
+    _mute_retry.pop(target, None)
 
 def update_cycle_led(note: int, target: str):
     if target in _user_cycled:
@@ -662,6 +683,7 @@ def toggle_profile():
     channel_muted.clear()
     active_mix.clear()
     _mute_suppress.clear()
+    _mute_retry.clear()
     _user_cycled.clear()
 
 def sync_active_profile(state: dict):
