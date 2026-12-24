@@ -381,6 +381,7 @@ def send_cmd(cmd: dict):
 
 def cmd_worker():
     while True:
+        s = None
         try:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.connect(SOCK)
@@ -413,8 +414,16 @@ def cmd_worker():
                     f"Content-Type: application/json\r\n"
                     f"Content-Length: {len(body)}\r\n\r\n"
                 ).encode() + body
-                s.sendall(req)
+                try:
+                    s.sendall(req)
+                except Exception:
+                    cmd_queue.putleft(cmd)
+                    raise
+
         except Exception:
+            if s:
+                try: s.close()
+                except Exception: pass
             time.sleep(0.5)
 
 def _recv_http_response(s: socket.socket) -> tuple[int, dict, bytes]:
@@ -751,7 +760,6 @@ def on_midi(data):
 
             elif kind == "command":
                 run_command(target)
-                # Brief LED flash as confirmation
                 set_button_led(note, True)
                 threading.Timer(0.5, lambda n=note: set_button_led(n, False)).start()
 
