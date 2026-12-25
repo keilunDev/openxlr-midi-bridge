@@ -39,6 +39,7 @@ DEFAULTS = {
         "port": 9123,
     },
     "profiles": ["Speakers", "Headphones"],
+    "default_profile": "Speakers",
     "knobs": {
         "1": {"kind": "gain", "target": "xlr1", "min": -30, "max": 30},
         "2": {"kind": "vol", "target": "browser", "min": 0, "max": 1},
@@ -118,7 +119,8 @@ ELGATO_IP = CFG["elgato"]["ip"]
 ELGATO_PORT = CFG["elgato"]["port"]
 
 PROFILES = CFG["profiles"]
-active_profile: str = PROFILES[0]
+DEFAULT_PROFILE = CFG.get("default_profile", PROFILES[0])
+active_profile: str = DEFAULT_PROFILE
 _profile_toggle_time: float = 0.0
 
 KNOBS: dict[int, tuple] = {}
@@ -582,15 +584,13 @@ def derive_state(state: dict):
         local_muted = channel_muted.get(target, False)
 
         if derived_muted != local_muted:
-            # OpenXLR state disagrees with our local intent —
-            # the command may not have been applied. Re-send.
             retries = _mute_retry.get(target, 0)
             if retries < 3:
                 print(f"  MISMATCH {target}: local={local_muted} openxlr={derived_muted} → re-sending (retry {retries+1})")
                 send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": p_mix, "value": local_muted})
                 _mute_retry[target] = retries + 1
-                _mute_suppress[target] = now  # extend suppress
-                continue  # keep local state, don't overwrite
+                _mute_suppress[target] = now
+                continue
             else:
                 print(f"  MISMATCH {target}: giving up after {retries} retries, adopting OpenXLR state")
                 _mute_retry.pop(target, None)
@@ -892,8 +892,18 @@ def restore_ui_state():
         global last_state
         last_state = state
         profile = state.get("activeProfile", "")
-        if profile in PROFILES:
+
+        # Force the configured default profile on startup
+        if profile != DEFAULT_PROFILE:
+            print(f"  Startup: forcing profile '{DEFAULT_PROFILE}' (was '{profile}')")
+            send_cmd({"cmd": "loadProfile", "name": DEFAULT_PROFILE})
+            active_profile = DEFAULT_PROFILE
+            _profile_toggle_time = time.monotonic()
+        elif profile in PROFILES:
             active_profile = profile
+        else:
+            active_profile = DEFAULT_PROFILE
+
         debug_dump(state)
 
         for cc, (kind, target, min_v, max_v) in KNOBS.items():
