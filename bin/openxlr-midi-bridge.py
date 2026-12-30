@@ -8,18 +8,18 @@ Config: ~/.config/openxlr-midi-bridge/config.json
 
 Encoder config: Relative1 (set in X-Touch Editor → Encoders → Min Value)
 """
-import asyncio
 import json
 import os
-import queue
 import socket
 import subprocess
 import threading
 import time
 import urllib.request
 
-from websockets.asyncio.client import unix_connect  # websockets >= 13
 from rtmidi import MidiIn, MidiOut  # pip install python-rtmidi
+
+# Debug mode - set to True for verbose logging
+DEBUG = os.environ.get("OPENXLR_DEBUG", "0") == "1"
 
 # ─── CONFIG FILE ──────────────────────────────────────────────────────────────
 
@@ -33,7 +33,7 @@ DEFAULTS = {
     "knob_idle_secs": 2.0,
     "fader_cc": 9,
     "fader_channel": 10,
-    "suppress_secs": 1.0,
+    "suppress_secs": 2.0,
     "elgato": {
         "ip": "192.168.1.180",
         "port": 9123,
@@ -156,15 +156,16 @@ def _resolve_mic_source() -> str | None:
         print(f"  _resolve_mic_source error: {e}")
     return None
 
-def usb_mic_mute(mute: bool):
+def usb_mic_mute(mute: bool) -> bool:
     src = _resolve_mic_source()
     if not src:
         print("  WARNING: no mic source found, cannot mute")
-        return
-    subprocess.run(
+        return False
+    result = subprocess.run(
         ["pactl", "set-source-mute", src, "1" if mute else "0"],
         capture_output=True,
     )
+    return result.returncode == 0
 
 def usb_mic_is_muted() -> bool | None:
     src = _resolve_mic_source()
@@ -198,6 +199,8 @@ def mic_mute_poller():
         time.sleep(1.0)
         cur = usb_mic_is_muted()
         if cur is not None and cur != last:
+            if time.monotonic() - _mic_mute_suppress < SUPPRESS_SECS:
+                continue  # Keep comparing against pre-tap value; PulseAudio lag
             last = cur
             mic_muted = cur
             set_button_led(8, mic_muted)
@@ -205,7 +208,25 @@ def mic_mute_poller():
 # ─── ELGATO LIGHT ─────────────────────────────────────────────────────────────
 
 light_state = {"on": 0, "brightness": 50, "temperature": 250}
-elgato_queue = queue.Queue()
+
+def elgato_sync() -> bool:
+    """Sync light state from device. Returns True if successful."""
+    try:
+        req = urllib.request.Request(
+            f"http://{ELGATO_IP}:{ELGATO_PORT}/elgato/lights",
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            data = json.loads(resp.read())
+        if data.get("numberOfLights", 0) > 0:
+            l = data["lights"][0]
+            light_state["on"] = l.get("on", 0)
+            light_state["brightness"] = l.get("brightness", 50)
+            light_state["temperature"] = l.get("temperature", 250)
+            return True
+    except Exception:
+        pass
+    return False
 
 def elgato_kelvin() -> int:
     t = light_state["temperature"]
@@ -217,13 +238,12 @@ def elgato_set_kelvin(kelvin: int):
     elgato_set(temperature=max(143, min(344, elgato_val)))
 
 def elgato_set(**kwargs):
-    light_state.update(kwargs)
     body = json.dumps({
-        "numberOfLights": 1,
+        "numberOfLight": 1,
         "lights": [{
-            "on": light_state["on"],
-            "brightness": light_state["brightness"],
-            "temperature": light_state["temperature"],
+            "on": kwargs.get("on", light_state["on"]),
+            "brightness": kwargs.get("brightness", light_state["brightness"]),
+            "temperature": kwargs.get("temperature", light_state["temperature"]),
         }]
     }).encode()
     req = urllib.request.Request(
@@ -232,7 +252,17 @@ def elgato_set(**kwargs):
         headers={"Content-Type": "application/json"},
         method="PUT",
     )
-    elgato_queue.put(req)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if resp.status == 200:
+                light_state.update(kwargs)
+                return True
+            else:
+                print(f"  [ELGATO] HTTP {resp.status}")
+                return False
+    except Exception as e:
+        print(f"  [ELGATO] {e}")
+        return False
 
 def elgato_toggle():
     elgato_set(on=1 - light_state["on"])
@@ -255,16 +285,6 @@ def elgato_restore():
             light_state["temperature"] = l.get("temperature", 250)
     except Exception:
         pass
-
-def elgato_worker():
-    while True:
-        req = elgato_queue.get()
-        while not elgato_queue.empty():
-            req = elgato_queue.get()
-        try:
-            urllib.request.urlopen(req, timeout=1)
-        except Exception:
-            pass
 
 # ─── FADER COALESCER ──────────────────────────────────────────────────────────
 
@@ -374,59 +394,49 @@ def set_fader_position(brightness: int):
     with _midi_lock:
         midi_out.send_message([0xB0 | MIDI_CHANNEL, FADER_CC, val])
 
-# ─── OPENXLR API (persistent connection + drain thread) ──────────────────────
+# ─── OPENXLR API (synchronous commands) ────────────────────────────────────────
 
-cmd_queue = queue.Queue()
+def send_cmd(cmd: dict) -> bool:
+    """Send a command synchronously and wait for OpenXLR to acknowledge.
+    Returns True on success, False on failure."""
+    body = json.dumps(cmd).encode()
+    req = (
+        f"POST /api/v1/commands HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode() + body
 
-def send_cmd(cmd: dict):
-    cmd_queue.put(cmd)
-
-def cmd_worker():
-    while True:
-        s = None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(SOCK)
+        s.sendall(req)
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            resp += chunk
         try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(SOCK)
-            s.settimeout(None)
+            s.settimeout(0.5)
+            rest = s.recv(65536)
+            if rest:
+                resp += rest
+        except socket.timeout:
+            pass
+        if b'"ok":true' in resp:
+            return True
+        if b'"ok":false' in resp:
+            print(f"  [CMD REJECTED] {cmd}")
+        return False
+    except Exception as e:
+        print(f"  [CMD ERROR] {e}")
+        return False
+    finally:
+        s.close()
 
-            def drain():
-                while True:
-                    try:
-                        data = s.recv(65536)
-                        if not data:
-                            break
-                        try:
-                            if data.startswith(b"HTTP/"):
-                                body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
-                                if b'"ok":false' in body:
-                                    print(f"  CMD ERROR: {body[:300]!r}")
-                        except Exception:
-                            pass
-                    except Exception:
-                        break
-
-            threading.Thread(target=drain, daemon=True).start()
-
-            while True:
-                cmd = cmd_queue.get()
-                body = json.dumps(cmd).encode()
-                req = (
-                    f"POST /api/v1/commands HTTP/1.1\r\n"
-                    f"Host: localhost\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n\r\n"
-                ).encode() + body
-                try:
-                    s.sendall(req)
-                except Exception:
-                    cmd_queue.putleft(cmd)
-                    raise
-
-        except Exception:
-            if s:
-                try: s.close()
-                except Exception: pass
-            time.sleep(0.5)
 
 def _recv_http_response(s: socket.socket) -> tuple[int, dict, bytes]:
     data = b""
@@ -522,9 +532,17 @@ _user_cycled: set = set()
 
 _mute_suppress: dict = {}
 _mute_retry: dict = {}
+_mute_gen: dict[str, int] = {}  # Generation counter for _reassert validation
+_mute_mix: dict[str, str] = {}   # Which mix target was muted by toggle_mute
 _mic_mute_suppress: float = 0.0
+_toggle_suppress: dict[int, float] = {}  # Button-specific suppress for light/profile toggles
 
 _pending_volumes: dict[str, float] = {}
+
+# ─── BUTTON DEBOUNCE ──────────────────────────────────────────────────────────
+
+_last_btn_ts: dict[int, float] = {}
+BTN_DEBOUNCE_SECS = 0.1  # 100 ms
 
 def primary_mix() -> str:
     return "monitor2" if active_profile == "Speakers" else "monitor"
@@ -559,17 +577,23 @@ def derive_state(state: dict):
     now = time.monotonic()
     p_mix = primary_mix()
 
+    # Skip mic_mute LED updates while PulseAudio propagates
+    if now - _mic_mute_suppress < SUPPRESS_SECS:
+        pass
+    
     for target in MIX_CYCLE:
         if target not in present_ids:
             continue
+        # Skip during channel mute suppress window (user recently toggled)
         if now - _mute_suppress.get(target, 0) < SUPPRESS_SECS:
             continue
 
         ch = get_channel(state, target)
         muted_in = ch.get("mutedIn", [])
+
+        # Update routing (only when first seen)
         in_mon = "monitor" in muted_in
         in_mon2 = "monitor2" in muted_in
-
         if in_mon and in_mon2:
             if target not in active_mix:
                 active_mix[target] = "headphones"
@@ -579,24 +603,14 @@ def derive_state(state: dict):
             active_mix[target] = "speakers"
         else:
             active_mix[target] = "headphones"
+        if active_mix.get(target) == "speakers":
+            _user_cycled.add(target)
+        elif active_mix.get(target) == "headphones":
+            _user_cycled.discard(target)
 
+        # Sync channel muted state from hardware (NO send_cmd - read only)
         derived_muted = p_mix in muted_in
-        local_muted = channel_muted.get(target, False)
-
-        if derived_muted != local_muted:
-            retries = _mute_retry.get(target, 0)
-            if retries < 3:
-                print(f"  MISMATCH {target}: local={local_muted} openxlr={derived_muted} → re-sending (retry {retries+1})")
-                send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": p_mix, "value": local_muted})
-                _mute_retry[target] = retries + 1
-                _mute_suppress[target] = now
-                continue
-            else:
-                print(f"  MISMATCH {target}: giving up after {retries} retries, adopting OpenXLR state")
-                _mute_retry.pop(target, None)
-
         channel_muted[target] = derived_muted
-        _mute_retry.pop(target, None)
 
 def apply_channel_state(target: str):
     dest = active_mix.get(target, "headphones")
@@ -630,11 +644,15 @@ def cycle_mix(target: str):
     apply_channel_state(target)
 
 def toggle_mute(target: str):
-    channel_muted[target] = not channel_muted.get(target, False)
     p_mix = primary_mix()
-    send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": p_mix, "value": channel_muted[target]})
-    _mute_suppress[target] = time.monotonic()
-    _mute_retry.pop(target, None)
+    prev_muted = channel_muted.get(target, False)
+    desired_muted = not prev_muted
+    success = send_cmd({"cmd": "setChannelMuted", "channel": target, "mix": p_mix, "value": desired_muted})
+    if DEBUG:
+        print(f"    toggle_mute({target}): prev={prev_muted} -> desired={desired_muted}, success={success}, p_mix={p_mix}")
+    if success:
+        channel_muted[target] = desired_muted  # Update local state only after confirmation
+        _mute_suppress[target] = time.monotonic()  # CRITICAL: prevent 500ms poll from clobbering
 
 def update_cycle_led(note: int, target: str):
     if target in _user_cycled:
@@ -672,29 +690,33 @@ def restore_volumes():
     _pending_volumes.clear()
     print(f"  Volumes restored after profile switch")
 
-def toggle_profile():
+def toggle_profile() -> bool:
     global active_profile, _profile_toggle_time
     idx = (PROFILES.index(active_profile) + 1) % len(PROFILES)
     new_profile = PROFILES[idx]
     snapshot_volumes()
-    send_cmd({"cmd": "loadProfile", "name": new_profile})
-    active_profile = new_profile
-    _profile_toggle_time = time.monotonic()
-    channel_muted.clear()
-    active_mix.clear()
-    _mute_suppress.clear()
-    _mute_retry.clear()
-    _user_cycled.clear()
+    success = send_cmd({"cmd": "loadProfile", "name": new_profile})
+    if success:
+        active_profile = new_profile
+        _profile_toggle_time = time.monotonic()
+        active_mix.clear()
+        _mute_suppress.clear()
+        _mute_retry.clear()
+        _user_cycled.clear()
+        _mute_mix.clear()
+    return success
 
 def sync_active_profile(state: dict):
-    global active_profile
+    global active_profile, _mute_mix
     profile = state.get("activeProfile", "")
     if profile not in PROFILES:
         return
     if profile == active_profile:
         return
-    if time.monotonic() - _profile_toggle_time < 2.0:
+    if time.monotonic() - _profile_toggle_time < SUPPRESS_SECS:
         return
+    # Profile changed - invalidate cached mute mix since mix definitions change
+    _mute_mix.clear()
     active_profile = profile
 
 # ─── COMMAND BUTTON ───────────────────────────────────────────────────────────
@@ -740,11 +762,15 @@ def on_midi(data):
 
         _last_sent[cc] = now
 
-    elif status & 0xF0 in (0x90, 0x80):
+    elif status & 0xF0 == 0x90 or status & 0xF0 == 0x80:
+        # Note On (0x90) for toggle ON, Note Off (0x80) for toggle OFF
+        # Both should trigger toggle button actions
         note, vel = data[1], data[2]
-
-        if status & 0xF0 == 0x90 and vel == 0:
+        
+        now = time.monotonic()
+        if now - _last_btn_ts.get(note, 0) < BTN_DEBOUNCE_SECS:
             return
+        _last_btn_ts[note] = now
 
         if note in KNOB_PRESS_NOTES:
             cc = KNOB_PRESS_NOTES[note]
@@ -759,26 +785,40 @@ def on_midi(data):
             kind, target = BUTTONS[note]
 
             if kind == "mic_mute":
-                mic_muted = not mic_muted
-                usb_mic_mute(mic_muted)
-                _mic_mute_suppress = time.monotonic()
-                set_button_led(note, mic_muted)
+                new_muted = not mic_muted
+                if DEBUG:
+                    print(f"  Button {note} MIC_MUTE: {mic_muted} -> {new_muted}")
+                if usb_mic_mute(new_muted):
+                    mic_muted = new_muted
+                    _mic_mute_suppress = time.monotonic()
+                    set_button_led(note, mic_muted)
 
             elif kind == "send":
+                if DEBUG:
+                    print(f"  Button {note} SEND({target}): channel_muted={channel_muted.get(target, False)}")
                 toggle_mute(target)
-                update_mute_led(note, target)
+                set_button_led(note, channel_muted.get(target, False))
 
             elif kind == "cycle":
                 cycle_mix(target)
                 update_cycle_led(note, target)
 
             elif kind == "light_toggle":
-                elgato_toggle()
-                set_button_led(note, light_state["on"] == 1)
+                new_on = 1 - light_state["on"]
+                if DEBUG:
+                    print(f"  Button {note} LIGHT_TOGGLE: {light_state['on']} -> {new_on}")
+                if elgato_set(on=new_on):
+                    now = time.monotonic()
+                    _toggle_suppress[note] = now
+                    set_button_led(note, light_state["on"] == 1)
 
             elif kind == "profile_toggle":
-                toggle_profile()
-                set_button_led(note, active_profile == "Speakers")
+                if DEBUG:
+                    print(f"  Button {note} PROFILE_TOGGLE: {active_profile} -> {PROFILES[(PROFILES.index(active_profile) + 1) % len(PROFILES)]}")
+                if toggle_profile():
+                    now = time.monotonic()
+                    _toggle_suppress[note] = now
+                    set_button_led(note, active_profile == "Speakers")
 
             elif kind == "command":
                 run_command(target)
@@ -788,16 +828,19 @@ def on_midi(data):
 # ─── STATE SYNC: OpenXLR → LEDs ───────────────────────────────────────────────
 
 def update_leds(state: dict):
-    global mic_muted, _mic_mute_suppress
-    derive_state(state)
-    sync_active_profile(state)
+    global mic_muted
     now = time.monotonic()
-
-    if now - _mic_mute_suppress > SUPPRESS_SECS:
-        hw_muted = usb_mic_is_muted()
-        if hw_muted is not None:
-            mic_muted = hw_muted
-    set_button_led(8, mic_muted)
+    
+    # Sync hardware state (channel_muted, active_mix) - always do this with polling
+    derive_state(state)
+    
+    sync_active_profile(state)
+    
+    # mic_mute is managed by on_midi and mic_mute_poller
+    if now - _mic_mute_suppress < SUPPRESS_SECS:
+        pass  # Skip - already set correctly by on_midi
+    else:
+        set_button_led(8, mic_muted)
 
     for cc, (kind, target, min_v, max_v) in KNOBS.items():
         if now < _knob_active_until.get(cc, 0):
@@ -818,9 +861,16 @@ def update_leds(state: dict):
         kind, target = BUTTONS.get(note, ("", None))
         if kind != "send":
             continue
+        # Skip LED update during suppress window - already set correctly by toggle_mute
+        if now - _mute_suppress.get(target, 0) < SUPPRESS_SECS:
+            continue
         set_button_led(note, channel_muted.get(target, False))
 
-    set_button_led(15, light_state["on"] == 1)
+    # Light toggle (button 15) - skip LED update during suppress
+    if now - _toggle_suppress.get(15, 0) < SUPPRESS_SECS:
+        pass
+    else:
+        set_button_led(15, light_state["on"] == 1)
 
     for note in range(16, 22):
         kind, target = BUTTONS.get(note, ("", None))
@@ -831,38 +881,27 @@ def update_leds(state: dict):
         else:
             set_button_led(note, False)
 
-    set_button_led(23, active_profile == "Speakers")
+    # Profile toggle (button 23) - skip LED update during suppress
+    if now - _toggle_suppress.get(23, 0) < SUPPRESS_SECS:
+        pass
+    else:
+        set_button_led(23, active_profile == "Speakers")
 
-# ─── EVENT LISTENER ───────────────────────────────────────────────────────────
+# ─── STATE POLLING (replaces WS to avoid profile re-apply conflicts) ───────────
 
-async def listen_events():
+def poll_state():
+    """Poll OpenXLR state periodically instead of persistent WS connection.
+    This avoids triggering the profile re-apply mechanism that fights user changes."""
     global last_state
     while True:
         try:
-            async with unix_connect(SOCK, uri="ws://localhost/api/v1/events") as ws:
-                print("WS connected")
-
-                state = http_get("/api/v1/state")
-                if state and "mixer" in state:
-                    last_state = state
-                    update_leds(state)
-                    print(f"LEDs synced on WS connect (profile: {active_profile})")
-
-                while True:
-                    msg = json.loads(await ws.recv())
-                    if "mixer" in msg:
-                        last_state = msg
-                        update_leds(msg)
-                    elif "activeProfile" in msg:
-                        state = http_get("/api/v1/state")
-                        if state and "mixer" in state:
-                            last_state = state
-                            restore_volumes()
-                            update_leds(state)
-                            print(f"LEDs re-synced after profile change → {active_profile}")
-        except Exception as e:
-            print(f"WS error: {e}")
-            await asyncio.sleep(1)
+            state = http_get("/api/v1/state")
+            if state and "mixer" in state:
+                last_state = state
+                update_leds(state)
+        except Exception:
+            pass
+        time.sleep(0.5)
 
 # ─── STARTUP RESTORE ──────────────────────────────────────────────────────────
 
@@ -893,7 +932,6 @@ def restore_ui_state():
         last_state = state
         profile = state.get("activeProfile", "")
 
-        # Force the configured default profile on startup
         if profile != DEFAULT_PROFILE:
             print(f"  Startup: forcing profile '{DEFAULT_PROFILE}' (was '{profile}')")
             send_cmd({"cmd": "loadProfile", "name": DEFAULT_PROFILE})
@@ -905,6 +943,13 @@ def restore_ui_state():
             active_profile = DEFAULT_PROFILE
 
         debug_dump(state)
+
+        # Initialize channel_muted from hardware (profile's mute state)
+        p_mix = primary_mix()
+        for ch in state.get("mixer", {}).get("channels", []):
+            target = ch.get("id")
+            if target in MIX_CYCLE:
+                channel_muted[target] = p_mix in ch.get("mutedIn", [])
 
         for cc, (kind, target, min_v, max_v) in KNOBS.items():
             if kind == "gain":
@@ -932,12 +977,10 @@ def main():
 
     restore_ui_state()
 
-    threading.Thread(target=cmd_worker, daemon=True).start()
-    threading.Thread(target=elgato_worker, daemon=True).start()
     threading.Thread(target=fader_worker, daemon=True).start()
     threading.Thread(target=knob_worker, daemon=True).start()
     threading.Thread(target=mic_mute_poller, daemon=True).start()
-    threading.Thread(target=lambda: asyncio.run(listen_events()), daemon=True).start()
+    threading.Thread(target=poll_state, daemon=True).start()
 
     midi_in = MidiIn()
     midi_in.open_port(PORT)
