@@ -221,15 +221,15 @@ def elgato_sync() -> bool:
         if data.get("numberOfLights", 0) > 0:
             l = data["lights"][0]
             light_state["on"] = l.get("on", 0)
-            light_state["brightness"] = l.get("brightness", 50)
-            light_state["temperature"] = l.get("temperature", 250)
+            light_state["brightness"] = max(0, min(100, l.get("brightness", 50)))
+            light_state["temperature"] = max(143, min(344, l.get("temperature", 250)))
             return True
     except Exception:
         pass
     return False
 
 def elgato_kelvin() -> int:
-    t = light_state["temperature"]
+    t = max(143, min(344, light_state["temperature"]))
     return int(2900 + (344 - t) / (344 - 143) * (7000 - 2900))
 
 def elgato_set_kelvin(kelvin: int):
@@ -239,7 +239,7 @@ def elgato_set_kelvin(kelvin: int):
 
 def elgato_set(**kwargs):
     body = json.dumps({
-        "numberOfLight": 1,
+        "numberOfLights": 1,
         "lights": [{
             "on": kwargs.get("on", light_state["on"]),
             "brightness": kwargs.get("brightness", light_state["brightness"]),
@@ -268,7 +268,7 @@ def elgato_toggle():
     elgato_set(on=1 - light_state["on"])
 
 def elgato_brightness(pct: int):
-    elgato_set(brightness=max(3, min(100, pct)))
+    elgato_set(brightness=max(0, min(100, pct)))
 
 def elgato_restore():
     try:
@@ -281,8 +281,8 @@ def elgato_restore():
         if data.get("numberOfLights", 0) > 0:
             l = data["lights"][0]
             light_state["on"] = l.get("on", 0)
-            light_state["brightness"] = l.get("brightness", 50)
-            light_state["temperature"] = l.get("temperature", 250)
+            light_state["brightness"] = max(0, min(100, l.get("brightness", 50)))
+            light_state["temperature"] = max(143, min(344, l.get("temperature", 250)))
     except Exception:
         pass
 
@@ -390,7 +390,7 @@ def set_button_led(press_note: int, on: bool):
         midi_out.send_message([0x90 | GLOBAL_CHANNEL, note, vel])
 
 def set_fader_position(brightness: int):
-    val = int((max(3, min(100, brightness)) - 3) / 97 * 127)
+    val = int((max(0, min(100, brightness)) - 0) / 100 * 127)
     with _midi_lock:
         midi_out.send_message([0xB0 | MIDI_CHANNEL, FADER_CC, val])
 
@@ -747,7 +747,7 @@ def on_midi(data):
 
         if cc == FADER_CC and ch == FADER_CHANNEL:
             with _fader_lock:
-                _fader_value = int(val / 127 * 97) + 3
+                _fader_value = int(val / 127 * 100)
             return
 
         if cc not in KNOBS:
