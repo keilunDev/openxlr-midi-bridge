@@ -17,7 +17,7 @@ Bridges a Behringer X-Touch Mini (Relative1 encoders) to the OpenXLR daemon and 
 | **Bottom row 1–6** | Cycle mix routing (LED = routed to speakers) |
 | **Bottom row 8** | Profile toggle (LED = Speakers active) |
 
-> **X-Touch Mini Setup:** In X-Touch Editor, set all 8 encoders to **Relative1** mode (Encoders → Min Value → Dump to device).
+> **X-Touch Mini Setup:** In X-Touch Editor, set all 8 encoders to **Relative1** mode (Encoders → Min Value → Dump to device) and all buttons to Toggle mode.
 
 ## Requirements
 
