@@ -1,6 +1,6 @@
 # openxlr-midi-bridge
 
-Bridges a Behringer X-Touch Mini (Relative1 encoders) to the OpenXLR daemon and an Elgato Ring Light.
+Bridges a Behringer X-Touch Mini (Relative1 encoders) to the OpenXLR daemon and an Elgato Ring Light. Tested on Fedora 45
 
 ## Controls
 
