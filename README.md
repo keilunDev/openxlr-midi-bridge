@@ -12,7 +12,7 @@ Bridges a Behringer X-Touch Mini (Relative1 encoders) to the OpenXLR daemon and 
 | **Fader** | Light brightness (3–100%) |
 | **Knob press 2–7** | Cycle mix destination (headphones ↔ speakers) for that channel |
 | **Top row 1–6** | Mute channel in primary monitor mix (LED = muted) |
-| **Top row 7** | Mic mute via `pactl` (LED = muted) |
+| **Top row 1** | Mic mute via `pactl` (LED = muted) |
 | **Top row 8** | Light on/off (LED = on) |
 | **Bottom row 1–6** | Cycle mix routing (LED = routed to speakers) |
 | **Bottom row 8** | Profile toggle (LED = Speakers active) |
